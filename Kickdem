@@ -1,0 +1,299 @@
+--[[ WallKickBackflip.lua — jump at a wall, flip off it, land smoothly.
+Rotation-only during the flip (position stays physics-driven) so the
+camera never snaps. Collision + WASD control are handed off during the
+flip so nothing fights the launch. Includes combo captions, milestones,
+dust effects, and a small on/off UI panel.
+Flip spins the wrong way? Set CONFIG.FlipDirection to -1. ]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local CollectionService = game:GetService("CollectionService")
+local player = Players.LocalPlayer
+
+local CONFIG = {
+	RayDistance = 3, MinAirTime = 0.05, MaxWallAngle = 25, WallClearance = 2.2,
+	BackflipDuration = 0.45, FlipDirection = 1, LaunchUpSpeed = 24, LaunchAwaySpeed = 10,
+	Cooldown = 0.6, MinApproachSpeed = 4, RequireWallTag = false, WallTag = "WallKickable",
+	ComboWindow = 2.5,
+}
+
+local character = player.Character or player.CharacterAdded:Wait()
+local humanoid = character:WaitForChild("Humanoid")
+local rootPart = character:WaitForChild("HumanoidRootPart")
+
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+raycastParams.FilterDescendantsInstances = { character }
+
+local state = {
+	airTime = 0, isWallKicking = false, lastWallKickTime = -math.huge, enabled = true,
+	activeFlipConnection = nil, landedConnection = nil, cachedCollisions = {},
+	comboCount = 0, bestCombo = 0, milestonesShown = {},
+}
+
+-- Filled in by buildUI() / connectLandingDetection() below.
+local showCaption, showMilestone, comboValueLabel, connectLandingDetection
+
+local CAPTIONS = {
+	[1] = { "WALL KICK!", "Off the wall!", "Bonk.", "Newton who?" },
+	[2] = { "DOUBLE KICK!", "Two in a row!", "Spider-Man who?", "Double trouble." },
+	[3] = { "TRIPLE THREAT!", "Certified wall goblin.", "Gravity's crying.", "Sheesh." },
+	[4] = { "UNSTOPPABLE!", "Okay Sonic, chill.", "Parkour????", "Wall kick supremacy." },
+}
+local MILESTONES = { { 20, "SKILLED" }, { 50, "MASTER" }, { 80, "ELITE" }, { 110, "LEGENDARY" }, { 150, "GODLIKE" } }
+
+local captionQueues = {}
+local function shuffled(list)
+	local copy = {}
+	for i, v in ipairs(list) do copy[i] = v end
+	for i = #copy, 2, -1 do
+		local j = math.random(1, i)
+		copy[i], copy[j] = copy[j], copy[i]
+	end
+	return copy
+end
+-- Pops from a shuffled per-tier queue, refilling once empty, so all
+-- captions cycle through before any repeat.
+local function nextCaption(tier)
+	local q = captionQueues[tier]
+	if not q or #q == 0 then
+		q = shuffled(CAPTIONS[tier])
+		captionQueues[tier] = q
+	end
+	return table.remove(q)
+end
+
+local function onCharacterAdded(newCharacter)
+	if state.activeFlipConnection then state.activeFlipConnection:Disconnect(); state.activeFlipConnection = nil end
+	if state.landedConnection then state.landedConnection:Disconnect(); state.landedConnection = nil end
+	character = newCharacter
+	humanoid = character:WaitForChild("Humanoid")
+	rootPart = character:WaitForChild("HumanoidRootPart")
+	raycastParams.FilterDescendantsInstances = { character }
+	state.airTime, state.isWallKicking, state.cachedCollisions = 0, false, {}
+	if connectLandingDetection then connectLandingDetection() end
+end
+player.CharacterAdded:Connect(onCharacterAdded)
+
+-- Disables/restores collision on every character part so the engine's
+-- own wall collision can't stack with our scripted launch velocity.
+local function setCharacterCollision(enabled)
+	if enabled then
+		for part, was in pairs(state.cachedCollisions) do
+			if part and part.Parent then part.CanCollide = was end
+		end
+		state.cachedCollisions = {}
+	else
+		for _, part in ipairs(character:GetDescendants()) do
+			if part:IsA("BasePart") then
+				state.cachedCollisions[part] = part.CanCollide
+				part.CanCollide = false
+			end
+		end
+	end
+end
+
+local function castWallRay()
+	local velocity = rootPart.AssemblyLinearVelocity
+	local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
+	local direction = horizontal.Magnitude > CONFIG.MinApproachSpeed and horizontal.Unit or rootPart.CFrame.LookVector
+	return workspace:Raycast(rootPart.Position, direction * CONFIG.RayDistance, raycastParams)
+end
+
+local function isValidWall(result)
+	if not result or not result.Instance.CanCollide then return false end
+	if CONFIG.RequireWallTag and not CollectionService:HasTag(result.Instance, CONFIG.WallTag) then return false end
+	local angle = math.deg(math.acos(math.clamp(result.Normal:Dot(Vector3.new(0, 1, 0)), -1, 1)))
+	return math.abs(90 - angle) <= CONFIG.MaxWallAngle
+end
+
+-- Compact instance-creation helper: keeps UI/particle code short.
+local function new(class, props, parent)
+	local inst = Instance.new(class)
+	for k, v in pairs(props) do inst[k] = v end
+	if parent then inst.Parent = parent end
+	return inst
+end
+
+local function spawnDustBurst(position, normal)
+	local part = new("Part", {
+		Anchored = true, CanCollide = false, CanQuery = false, Transparency = 1,
+		Size = Vector3.new(0.2, 0.2, 0.2), CFrame = CFrame.new(position, position + normal),
+	}, workspace)
+	local emitter = new("ParticleEmitter", {
+		Texture = "rbxasset://textures/particles/smoke_main.dds",
+		Color = ColorSequence.new(Color3.fromRGB(200, 190, 170)),
+		Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.4), NumberSequenceKeypoint.new(1, 1.4) }),
+		Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.3), NumberSequenceKeypoint.new(1, 1) }),
+		Lifetime = NumberRange.new(0.3, 0.6), Speed = NumberRange.new(4, 8),
+		SpreadAngle = Vector2.new(45, 45), Acceleration = Vector3.new(0, 4, 0), Rate = 0,
+	}, part)
+	emitter:Emit(18)
+	task.delay(1.5, function() if part then part:Destroy() end end)
+end
+
+local function spawnLandingDust()
+	local hit = workspace:Raycast(rootPart.Position, Vector3.new(0, -6, 0), raycastParams)
+	spawnDustBurst(hit and hit.Position or (rootPart.Position - Vector3.new(0, 3, 0)), Vector3.new(0, 1, 0))
+end
+
+connectLandingDetection = function()
+	if state.landedConnection then state.landedConnection:Disconnect() end
+	state.landedConnection = humanoid.StateChanged:Connect(function(_, newState)
+		if newState == Enum.HumanoidStateType.Landed then spawnLandingDust() end
+	end)
+end
+connectLandingDetection()
+
+-- Contact, launch, and flip all happen together — no waiting phase.
+local function performWallKick(hitResult)
+	local previousKickTime = state.lastWallKickTime
+	state.isWallKicking = true
+	state.lastWallKickTime = os.clock()
+
+	state.comboCount = (state.lastWallKickTime - previousKickTime) <= CONFIG.ComboWindow and state.comboCount + 1 or 1
+	state.bestCombo = math.max(state.bestCombo, state.comboCount)
+	if showCaption then showCaption(nextCaption(math.min(state.comboCount, 4))) end
+	if comboValueLabel then comboValueLabel.Text = "Best Combo: " .. state.bestCombo end
+	for _, m in ipairs(MILESTONES) do
+		if state.bestCombo >= m[1] and not state.milestonesShown[m[1]] then
+			state.milestonesShown[m[1]] = true
+			if showMilestone then showMilestone(m[2]) end
+		end
+	end
+
+	local wallNormal = hitResult.Normal
+	spawnDustBurst(hitResult.Position, wallNormal)
+
+	local originalAutoRotate, originalPlatformStand = humanoid.AutoRotate, humanoid.PlatformStand
+	humanoid.AutoRotate = false
+	humanoid.PlatformStand = true -- stops WASD force from fighting the launch velocity
+	setCharacterCollision(false)
+
+	local clearance = math.max(CONFIG.WallClearance, rootPart.Size.Z / 2 + 0.8)
+	local contactPosition = hitResult.Position + wallNormal * clearance
+	local contactOrientation = CFrame.new(contactPosition, contactPosition + (-wallNormal)) - contactPosition
+	rootPart.CFrame = CFrame.new(contactPosition) * contactOrientation
+	rootPart.AssemblyLinearVelocity = (wallNormal * CONFIG.LaunchAwaySpeed) + Vector3.new(0, CONFIG.LaunchUpSpeed, 0)
+
+	local axis = (CFrame.new(contactPosition) * contactOrientation).RightVector
+	local startTime = os.clock()
+	local connection
+	connection = RunService.Heartbeat:Connect(function()
+		local alpha = (os.clock() - startTime) / CONFIG.BackflipDuration
+		if alpha >= 1 then
+			connection:Disconnect()
+			state.activeFlipConnection = nil
+			humanoid.AutoRotate, humanoid.PlatformStand = originalAutoRotate, originalPlatformStand
+			setCharacterCollision(true)
+			state.isWallKicking = false
+			return
+		end
+		-- Rotation only — position stays physics-driven, so the camera keeps tracking normally.
+		local angle = math.rad(360 * alpha) * CONFIG.FlipDirection
+		rootPart.CFrame = CFrame.new(rootPart.Position) * CFrame.fromAxisAngle(axis, angle) * contactOrientation
+	end)
+	state.activeFlipConnection = connection
+end
+
+RunService.Heartbeat:Connect(function(deltaTime)
+	if not state.enabled or not character or not humanoid or humanoid.Health <= 0 then return end
+	local isAirborne = humanoid:GetState() == Enum.HumanoidStateType.Freefall or humanoid:GetState() == Enum.HumanoidStateType.Jumping
+	state.airTime = (isAirborne and not state.isWallKicking) and (state.airTime + deltaTime) or 0
+	if state.isWallKicking then return end
+	local offCooldown = (os.clock() - state.lastWallKickTime) >= CONFIG.Cooldown
+	if not (isAirborne and state.airTime >= CONFIG.MinAirTime and offCooldown) then return end
+	local hitResult = castWallRay()
+	if isValidWall(hitResult) then performWallKick(hitResult) end
+end)
+
+-- ================= UI =================
+local function buildUI()
+	local screenGui = new("ScreenGui", { Name = "WallKickUI", ResetOnSpawn = false }, player:WaitForChild("PlayerGui"))
+	local panel = new("Frame", {
+		Size = UDim2.new(0, 190, 0, 110), Position = UDim2.new(1, -210, 0, 20),
+		BackgroundColor3 = Color3.fromRGB(32, 32, 38), BorderSizePixel = 0,
+	}, screenGui)
+	new("UICorner", { CornerRadius = UDim.new(0, 8) }, panel)
+
+	local titleBar = new("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = Color3.fromRGB(24, 24, 28), BorderSizePixel = 0 }, panel)
+	new("UICorner", { CornerRadius = UDim.new(0, 8) }, titleBar)
+	new("TextLabel", {
+		BackgroundTransparency = 1, Position = UDim2.new(0, 10, 0, 0), Size = UDim2.new(1, -70, 1, 0),
+		Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = Color3.fromRGB(240, 240, 240),
+		TextXAlignment = Enum.TextXAlignment.Left, Text = "Wall Kick",
+	}, titleBar)
+
+	local function titleButton(text, xOffset)
+		local button = new("TextButton", {
+			Size = UDim2.new(0, 26, 0, 26), Position = UDim2.new(1, xOffset, 0, 2),
+			BackgroundColor3 = Color3.fromRGB(45, 45, 52), Font = Enum.Font.GothamBold,
+			TextSize = 14, TextColor3 = Color3.fromRGB(230, 230, 230), Text = text,
+		}, titleBar)
+		new("UICorner", { CornerRadius = UDim.new(0, 6) }, button)
+		return button
+	end
+	local closeButton, minimizeButton = titleButton("x", -30), titleButton("_", -58)
+
+	local body = new("Frame", { Size = UDim2.new(1, 0, 1, -30), Position = UDim2.new(0, 0, 0, 30), BackgroundTransparency = 1 }, panel)
+
+	local toggleButton = new("TextButton", {
+		Size = UDim2.new(1, -20, 0, 34), Position = UDim2.new(0, 10, 0, 10),
+		Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = Color3.fromRGB(255, 255, 255),
+	}, body)
+	new("UICorner", { CornerRadius = UDim.new(0, 6) }, toggleButton)
+
+	local function refreshToggle()
+		toggleButton.Text = state.enabled and "ON" or "OFF"
+		toggleButton.BackgroundColor3 = state.enabled and Color3.fromRGB(46, 160, 90) or Color3.fromRGB(170, 55, 55)
+	end
+	refreshToggle()
+	toggleButton.MouseButton1Click:Connect(function() state.enabled = not state.enabled; refreshToggle() end)
+
+	comboValueLabel = new("TextLabel", {
+		BackgroundTransparency = 1, Position = UDim2.new(0, 10, 0, 50), Size = UDim2.new(1, -20, 0, 20),
+		Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = Color3.fromRGB(200, 200, 205),
+		TextXAlignment = Enum.TextXAlignment.Left, Text = "Best Combo: 0",
+	}, body)
+
+	local captionLabel = new("TextLabel", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.32, 0), Size = UDim2.new(0, 400, 0, 50),
+		BackgroundTransparency = 1, Font = Enum.Font.GothamBlack, TextSize = 34,
+		TextColor3 = Color3.fromRGB(255, 221, 64), TextStrokeTransparency = 0.4, TextTransparency = 1, Text = "",
+	}, screenGui)
+	showCaption = function(text)
+		captionLabel.Text, captionLabel.TextTransparency, captionLabel.TextStrokeTransparency = text, 0, 0.4
+		captionLabel.Size = UDim2.new(0, 320, 0, 42)
+		TweenService:Create(captionLabel, TweenInfo.new(0.15, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Size = UDim2.new(0, 400, 0, 50) }):Play()
+		task.delay(0.55, function()
+			TweenService:Create(captionLabel, TweenInfo.new(0.4), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+		end)
+	end
+
+	local milestoneLabel = new("TextLabel", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.42, 0), Size = UDim2.new(0, 460, 0, 60),
+		BackgroundTransparency = 1, Font = Enum.Font.GothamBlack, TextSize = 40,
+		TextColor3 = Color3.fromRGB(140, 200, 255), TextStrokeTransparency = 0.2, TextTransparency = 1, Text = "",
+	}, screenGui)
+	showMilestone = function(title)
+		milestoneLabel.Text = "★ " .. title .. " ★"
+		milestoneLabel.TextTransparency, milestoneLabel.TextStrokeTransparency = 0, 0.2
+		milestoneLabel.Size = UDim2.new(0, 360, 0, 48)
+		TweenService:Create(milestoneLabel, TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Size = UDim2.new(0, 460, 0, 60) }):Play()
+		task.delay(1.2, function()
+			TweenService:Create(milestoneLabel, TweenInfo.new(0.6), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+		end)
+	end
+
+	local minimized = false
+	minimizeButton.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		body.Visible = not minimized
+		TweenService:Create(panel, TweenInfo.new(0.15), { Size = minimized and UDim2.new(0, 190, 0, 30) or UDim2.new(0, 190, 0, 110) }):Play()
+	end)
+	closeButton.MouseButton1Click:Connect(function() screenGui:Destroy() end)
+end
+
+buildUI()
+
